@@ -109,7 +109,12 @@ that were configured via the ``cpu-dispatch`` build option. They are not
 activated by default; their definitions and compiler flags are only passed
 while building the dispatched variants of **dispatch-able sources**.
 
+.. The second label keeps the anchor that Sphinx generated for the previous
+   title of this section, "Dispatch-able sources and configuration
+   statements", so that existing links to it keep working.
+
 .. _dispatchable-sources:
+.. _dispatch-able-sources-and-configuration-statements:
 
 5- Dispatch-able sources and multi-targets
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -219,12 +224,23 @@ every variant of the dispatch-able source is built as a static library.
     variant a unique name; it expands to ``NAME_<TARGET>`` in a dispatched
     variant and to ``NAME`` in the baseline variant.
 
-  - ``NPY_CPU_DISPATCH_DECLARE(prototype)``: declares the prototype of the
-    baseline variant and of every dispatched variant.
+  - ``NPY_CPU_DISPATCH_DECLARE(declaration, (parameters))``: declares the
+    prototype of the baseline variant, if there is one, and of every
+    dispatched variant. The part before the comma is the declaration up to
+    the name of the function or variable, the part after it the parameter
+    list in parentheses; for variables there's no comma and no parameter
+    list.
 
-  - ``NPY_CPU_DISPATCH_CALL(...)``: tests the enabled targets against the
-    running CPU, from the highest to the lowest interest, and calls the
-    highest supported variant; the baseline variant is the fallback.
+  - ``NPY_CPU_DISPATCH_CALL(expression, (arguments))``: tests the enabled
+    targets against the running CPU, from the highest to the lowest interest,
+    and calls the highest supported variant. The first argument names the
+    function or variable, optionally within an assignment as in the example
+    below, the second one holds the arguments of the call in parentheses; for
+    variables the comma and the second argument are omitted. If the source
+    has a baseline variant, its implementation is called when the CPU
+    supports none of the enabled targets; this fallback isn't part of the
+    arguments, the macro adds it itself. For sources without a baseline
+    variant use ``NPY_CPU_DISPATCH_CALL_XB``.
 
   For example, the dispatch-able source of the test module defines its
   exported symbols with ``NPY_CPU_DISPATCH_CURFX`` (abridged from
