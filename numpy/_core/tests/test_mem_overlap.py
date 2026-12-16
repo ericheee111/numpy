@@ -931,3 +931,98 @@ class TestUFunc:
 
         x += x.T
         assert_array_equal(x - x.T, 0)
+
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+    def test_logical_not_float_overlap(self, dtype):
+        # A bool output that overlaps its float input takes the ufunc
+        # fast-path without an np.nditer when the output is before the input,
+        # and the iterator path, with a copy of the output, when it is behind.
+        # The distances cover less than, equal to and more than 64 bytes.
+        # The reference is computed from the bits of the input.
+        itemsize = np.dtype(dtype).itemsize
+        uint = np.dtype(f"u{itemsize}").type
+        exponent_bits = {2: 5, 4: 8, 8: 11}[itemsize]
+        mantissa_bits = itemsize * 8 - 1 - exponent_bits
+        sign = 1 << (itemsize * 8 - 1)
+        sign_mask = uint(sign - 1)
+
+        n = 300
+
+        def reference(x):
+            return (x.view(uint) & sign_mask) == 0
+
+        random = np.random.RandomState(1234).standard_normal(n)
+        random = random.astype(dtype).view(uint)
+        random[::7] = 0                                    # +0
+        random[1::11] = sign                               # -0
+        random[2::13] = ((1 << exponent_bits) - 1) << mantissa_bits    # +inf
+
+        # +0, -0 and the smallest subnormal of either sign, in an aperiodic
+        # pattern.  A loop that writes its output over input that it has not
+        # read yet turns a zero into a non-zero value as soon as it writes a
+        # 1 into any of its bytes, and a smallest subnormal into a zero when
+        # it writes a 0 into its lowest byte.  With other non-zero values the
+        # overwritten input would mostly stay non-zero and the wrong order
+        # would not show.  The first eight elements are non-zero, so that,
+        # with the output 64 bytes behind the input, the first block of a
+        # loop that handles eight elements at a time is written as eight
+        # zero bytes over an element that is read later.
+        rng = np.random.RandomState(4321)
+        dense = rng.randint(0, 2, size=n).astype(uint)   # +0 or smallest subnormal
+        negative = rng.randint(0, 2, size=n).astype(bool)
+        dense[negative] ^= uint(sign)                   # -0 or -smallest subnormal
+        dense[:8] = 1
+
+        # (start of the input, start of the output, input reversed), in bytes.
+        # The distances cover less than, equal to and more than 64 bytes, and
+        # 128 bytes: a loop that handles sixteen float64 elements at a time
+        # writes over the input of its next block only from that distance on.
+        layouts = [(distance, 0, False) for distance in (1, 8, 63, 64, 65, 128)]
+        layouts += [(0, distance, False) for distance in (1, 8, 63, 64, 65, 128)]
+        layouts += [(16, 16, False), (64, 0, True), (0, 64, True)]
+        where = (np.arange(n) % 3) != 0
+
+        for name, bits in (("random", random), ("dense", dense)):
+            for in_start, out_start, reverse in layouts:
+                size = max(in_start + n * itemsize, out_start + n)
+                buffer = np.zeros(size, dtype=np.uint8)
+                out = buffer[out_start:out_start + n].view(np.bool_)
+                a = buffer[in_start:in_start + n * itemsize].view(dtype)
+                if reverse:
+                    a = a[::-1]
+
+                for with_where in (False, True):
+                    # The input first, then the output: initializing the output
+                    # overwrites the part of the input that it overlaps.
+                    a.view(uint)[...] = bits
+                    out[...] = True
+                    ref = reference(a).view(np.uint8)
+
+                    if with_where:
+                        # ``where`` leaves the other elements of the output as they are
+                        expected = out.view(np.uint8).copy()
+                        expected[where] = ref[where]
+                        np.logical_not(a, out=out, where=where)
+                    else:
+                        expected = ref
+                        np.logical_not(a, out=out)
+
+                    msg = (f"dtype={dtype}, data={name}, input at {in_start}, "
+                           f"output at {out_start}, reversed={reverse}, "
+                           f"where={with_where}")
+                    assert_array_equal(out.view(np.uint8), expected, err_msg=msg)
+
+            # A two-dimensional C-contiguous input and output, with the
+            # output before the input, behave in the same way as
+            # one-dimensional ones.
+            buffer = np.zeros(64 + n * itemsize, dtype=np.uint8)
+            out = buffer[:n].view(np.bool_).reshape(25, -1)
+            a = buffer[64:].view(dtype).reshape(25, -1)
+            a.view(uint)[...] = bits.reshape(a.shape)
+            out[...] = True
+            expected = reference(a).view(np.uint8)
+
+            np.logical_not(a, out=out)
+
+            assert_array_equal(out.view(np.uint8), expected,
+                               err_msg=f"dtype={dtype}, data={name}, two-dimensional")
