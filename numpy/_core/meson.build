@@ -1364,6 +1364,18 @@ src_umath = umath_gen_headers + [
   'src/umath/_scaled_float_dtype.c',
 ]
 
+# NEON kernels for the float16/float32/float64 logical_not loops.  They use
+# <arm_neon.h>, so the file is only built on AArch64.  The kernels themselves
+# are compiled only when NEON is part of the baseline of the build
+# (NPY_HAVE_NEON in the file): a build with -Ddisable-optimization=true or
+# -Dcpu-baseline=NONE does not contain them.
+if cpu_family == 'aarch64'
+  src_umath += [
+    'src/umath/loops_logical_not_aarch64.c',
+    'src/umath/loops_logical_not_aarch64.h',
+  ]
+endif
+
 # SVML object files. If functionality is migrated to universal intrinsics and
 # the object files are no longer needed, comment out the relevant object files
 # here. Note that this migration is desirable; we then get the performance
