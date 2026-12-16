@@ -5575,3 +5575,256 @@ class TestHypotErrorMessages:
     def test_hypot_error_message_multiple_args(self):
         with pytest.raises(TypeError, match="hypot\\(\\) takes .* but 4 were given"):
             np.hypot(1, 2, 3, 4)
+
+
+def _special_bits(dtype):
+    """
+    Bit patterns of the special values of float16, float32 or float64, as
+    Python integers and by name.
+
+    A float16, float32 and float64 value consists of a sign bit, an exponent
+    field of 5, 8 and 11 bits and a mantissa field of 10, 23 and 52 bits.  The
+    NaNs are given by their encoding: a quiet NaN has the most significant
+    mantissa bit set, a signaling NaN has it clear.
+    """
+    itemsize = np.dtype(dtype).itemsize
+    exponent_bits = {2: 5, 4: 8, 8: 11}[itemsize]
+    mantissa_bits = itemsize * 8 - 1 - exponent_bits
+    sign = 1 << (itemsize * 8 - 1)
+    mantissa = (1 << mantissa_bits) - 1
+    # one step of the exponent field, the exponent of 1.0 is its bias
+    unit = 1 << mantissa_bits
+    one = ((1 << (exponent_bits - 1)) - 1) * unit
+    # the exponent field of the infinities and the NaNs
+    exponent = ((1 << exponent_bits) - 1) * unit
+    quiet = 1 << (mantissa_bits - 1)
+
+    return {
+        "+0": 0,
+        "-0": sign,
+        "smallest subnormal": 1,
+        "-smallest subnormal": sign | 1,
+        "largest subnormal": mantissa,
+        "-largest subnormal": sign | mantissa,
+        "smallest normal": unit,
+        "-smallest normal": sign | unit,
+        "largest normal": (exponent - unit) | mantissa,
+        "-largest normal": sign | (exponent - unit) | mantissa,
+        "+inf": exponent,
+        "-inf": sign | exponent,
+        "qNaN": exponent | quiet,
+        "-qNaN": sign | exponent | quiet | 5,
+        "sNaN": exponent | 1,
+        "-sNaN": sign | exponent | 1,
+        "sNaN payload": exponent | (1 << (mantissa_bits - 2)),
+        "1.0": one,
+        "-1.0": sign | one,
+        "0.5": one - unit,
+        "2.0": one + unit,
+    }
+
+
+def _from_bits(dtype, bits):
+    """A float16, float32 or float64 array holding the given bit patterns."""
+    uint = np.dtype(f"u{np.dtype(dtype).itemsize}").type
+    return np.array(bits, dtype=uint).view(dtype)
+
+
+def _logical_not_reference(x):
+    """
+    ``logical_not(x)`` for a float array, computed from the bits of ``x``:
+    True where the bit pattern without its sign bit is zero, that is +0 and -0.
+    """
+    itemsize = x.dtype.itemsize
+    uint = np.dtype(f"u{itemsize}").type
+    bits = np.ascontiguousarray(x).view(uint)
+    return (bits & uint((1 << (itemsize * 8 - 1)) - 1)) == 0
+
+
+def _assert_logical_not(result, expected):
+    assert result.dtype == np.bool_
+    assert_array_equal(result, expected)
+    # the output is a canonical bool: only the bytes 0 and 1
+    assert_array_equal(result.view(np.uint8), expected.view(np.uint8))
+
+
+class TestLogicalNot:
+    """
+    Tests for the float16, float32 and float64 ``logical_not`` loops.
+
+    ``logical_not(x)`` is True if and only if ``x`` is +0 or -0.  The expected
+    values are computed from the bits of the input with integer operations, so
+    they do not depend on the loop that is tested.
+    """
+
+    dtypes = [np.float16, np.float32, np.float64]
+
+    @pytest.mark.parametrize("dtype", dtypes)
+    def test_special_values(self, dtype):
+        a = _from_bits(dtype, list(_special_bits(dtype).values()))
+        with np.errstate(invalid="ignore"):
+            _assert_logical_not(np.logical_not(a), _logical_not_reference(a))
+
+    @pytest.mark.parametrize("n", [0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 100])
+    @pytest.mark.parametrize("dtype", dtypes)
+    def test_lengths(self, dtype, n):
+        # The special values are repeated and rotated by the length, so that
+        # each of them falls into the body and into the tail of a vectorized
+        # loop, whatever its size.  Both zeros are placed at fixed positions,
+        # so that every array of at least two elements contains -0.
+        bits = _special_bits(dtype)
+        patterns = list(bits.values())
+        first = n % len(patterns)
+        patterns = patterns[first:] + patterns[:first]
+        a = _from_bits(dtype, (patterns * (n // len(patterns) + 1))[:n])
+        uint = np.dtype(f"u{np.dtype(dtype).itemsize}").type
+        a.view(uint)[1::4] = bits["-0"]
+        a.view(uint)[3::7] = bits["+0"]
+        with np.errstate(invalid="ignore"):
+            _assert_logical_not(np.logical_not(a), _logical_not_reference(a))
+
+    @pytest.mark.parametrize("dtype", dtypes)
+    def test_large_array(self, dtype):
+        # Special values at both ends and at some places in the middle of an
+        # array that is longer than the buffer size of the iterator.
+        patterns = list(_special_bits(dtype).values())
+        n = 10003
+        uint = np.dtype(f"u{np.dtype(dtype).itemsize}").type
+        a = np.full(n, 1.0, dtype=dtype)
+        a.view(uint)[:len(patterns)] = patterns
+        a.view(uint)[n - len(patterns):] = patterns[::-1]
+        for pos in (997, 4001, 5000, 8000):
+            a.view(uint)[pos - 3:pos + 3] = patterns[:6]
+
+        with np.errstate(invalid="ignore"):
+            _assert_logical_not(np.logical_not(a), _logical_not_reference(a))
+
+    @pytest.mark.parametrize("in_step", [1, 2, 3, -1, -2])
+    @pytest.mark.parametrize("out_step", [1, 2, -1])
+    @pytest.mark.parametrize("dtype", dtypes)
+    def test_strided(self, dtype, in_step, out_step):
+        patterns = list(_special_bits(dtype).values())
+        a = _from_bits(dtype, patterns * 6)[::in_step]
+        n = a.size
+        # The output is a strided view of an array that is True everywhere:
+        # the elements that the strided output does not cover must stay True.
+        out_buffer = np.ones(n * abs(out_step), dtype=bool)
+        out = out_buffer[::out_step]
+        expected = np.ones(n * abs(out_step), dtype=bool)
+        expected[::out_step] = _logical_not_reference(a)
+
+        with np.errstate(invalid="ignore"):
+            res = np.logical_not(a, out=out)
+
+        assert res is out
+        assert_array_equal(out_buffer, expected)
+
+    @pytest.mark.parametrize("n", [1, 7, 8, 9, 31, 33])
+    @pytest.mark.parametrize("dtype", dtypes)
+    def test_unaligned(self, dtype, n):
+        # The input is placed at every byte offset inside an element, 0 being
+        # the aligned one; the output is moved by 0 and 1 bytes.  The lengths
+        # cover the body and the tail of a loop that handles 8 elements at a
+        # time, at every phase.
+        itemsize = np.dtype(dtype).itemsize
+        uint = np.dtype(f"u{itemsize}").type
+        patterns = list(_special_bits(dtype).values())
+        bits = np.array((patterns * (n // 20 + 1))[:n], dtype=uint)
+        reference = _logical_not_reference(bits.view(dtype))
+
+        for in_offset in range(itemsize):
+            for out_offset in range(2):
+                in_buffer = np.zeros(n * itemsize + in_offset, dtype=np.uint8)
+                a = in_buffer[in_offset:].view(dtype)
+                a.view(uint)[...] = bits
+                # 2 is a sentinel outside of the output, which is True at
+                # the start
+                out_buffer = np.full(n + out_offset + 1, 2, dtype=np.uint8)
+                out_buffer[out_offset:out_offset + n] = 1
+                out = out_buffer[out_offset:out_offset + n].view(np.bool_)
+
+                with np.errstate(invalid="ignore"):
+                    np.logical_not(a, out=out)
+
+                expected = np.full(n + out_offset + 1, 2, dtype=np.uint8)
+                expected[out_offset:out_offset + n] = reference.view(np.uint8)
+                assert_array_equal(out_buffer, expected)
+
+    @pytest.mark.parametrize("dtype", dtypes)
+    def test_where(self, dtype):
+        patterns = list(_special_bits(dtype).values())
+        a = _from_bits(dtype, patterns * 2)
+        n = a.size
+        mask = (np.arange(n) % 3) != 0
+        # ``where`` leaves the other elements of the output untouched, so the
+        # output is passed in and starts as True everywhere.
+        out_buffer = np.ones(n * 2, dtype=bool)
+        out = out_buffer[::2]
+
+        with np.errstate(invalid="ignore"):
+            np.logical_not(a, out=out, where=mask)
+
+        expected = np.ones(n * 2, dtype=bool)
+        expected[::2][mask] = _logical_not_reference(a)[mask]
+        assert_array_equal(out_buffer, expected)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_errstate_signaling_nan(self, dtype):
+        # The float32 and float64 loops compare with 0.0.  Comparing a
+        # signaling NaN is an invalid floating-point operation, so the error
+        # state of ``invalid`` may apply to it.  Whether ``logical_not``
+        # reports floating-point errors at all is not a property of the
+        # loop, so the expected behaviour is taken from the loop that
+        # handles one element at a time: it is the only loop a strided
+        # input can take.  A loop that handles several elements at once
+        # must not differ from it, for signaling NaNs as for quiet ones.
+        bits = _special_bits(dtype)
+        inputs = {
+            "sNaN": [bits["+0"], bits["sNaN"], bits["qNaN"], bits["-sNaN"],
+                     bits["1.0"]],
+            "qNaN": [bits["+0"], bits["qNaN"], bits["-qNaN"], bits["1.0"],
+                     bits["+inf"]],
+        }
+
+        def behaviour(x, invalid):
+            # (number of RuntimeWarnings, exception or None); when nothing
+            # is raised the result must be right
+            with np.errstate(invalid=invalid):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    try:
+                        result = np.logical_not(x)
+                    except FloatingPointError:
+                        exception = "FloatingPointError"
+                    else:
+                        exception = None
+                        _assert_logical_not(result, _logical_not_reference(x))
+            nwarn = sum(1 for w in caught
+                        if issubclass(w.category, RuntimeWarning))
+            return nwarn, exception
+
+        for name, patterns in inputs.items():
+            # Include both a full vector block and a scalar tail.
+            a = _from_bits(dtype, patterns * 3)
+            # The same values, two elements apart: this input cannot take a
+            # loop that needs the elements to be adjacent.
+            strided = np.repeat(a, 2)[::2]
+
+            for invalid in ("ignore", "warn", "raise"):
+                contiguous = behaviour(a, invalid)
+                one_by_one = behaviour(strided, invalid)
+                msg = f"dtype={dtype}, input with {name}, invalid={invalid}"
+                if invalid == "ignore":
+                    assert contiguous == (0, None), msg
+                    assert one_by_one == (0, None), msg
+                else:
+                    assert contiguous == one_by_one, msg
+
+    @pytest.mark.parametrize("invalid", ["ignore", "warn", "raise"])
+    def test_errstate_signaling_nan_float16(self, invalid):
+        # The float16 loop tests the bits of the input, there is no
+        # floating-point comparison, so no floating-point error is signalled.
+        a = _from_bits(np.float16, list(_special_bits(np.float16).values()))
+        with np.errstate(invalid=invalid):
+            with assert_no_warnings():
+                assert_array_equal(np.logical_not(a), _logical_not_reference(a))
