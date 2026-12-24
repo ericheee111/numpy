@@ -931,3 +931,79 @@ class TestUFunc:
 
         x += x.T
         assert_array_equal(x - x.T, 0)
+
+    @pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+    def test_logical_not_float_overlap(self, dtype):
+        itemsize = np.dtype(dtype).itemsize
+        uint = np.dtype(f"u{itemsize}").type
+        exponent_bits = {2: 5, 4: 8, 8: 11}[itemsize]
+        mantissa_bits = itemsize * 8 - 1 - exponent_bits
+        sign = 1 << (itemsize * 8 - 1)
+        sign_mask = uint(sign - 1)
+
+        n = 300
+
+        def reference(x):
+            return (x.view(uint) & sign_mask) == 0
+
+        random = np.random.RandomState(1234).standard_normal(n)
+        random = random.astype(dtype).view(uint)
+        random[::7] = 0                                    # +0
+        random[1::11] = sign                               # -0
+        random[2::13] = ((1 << exponent_bits) - 1) << mantissa_bits    # +inf
+
+        # Overwriting a single byte can turn a zero into a subnormal or
+        # vice versa. This catches stores that clobber unread input.
+        rng = np.random.RandomState(4321)
+        dense = rng.randint(0, 2, size=n).astype(uint)   # +0 or smallest subnormal
+        negative = rng.randint(0, 2, size=n).astype(bool)
+        dense[negative] ^= uint(sign)                   # -0 or -smallest subnormal
+        dense[:8] = 1
+
+        # (input offset in bytes, output offset in bytes, reverse input)
+        # Include offsets on either side of the 64-byte NEON overlap check.
+        layouts = [(distance, 0, False) for distance in (1, 8, 63, 64, 65, 128)]
+        layouts += [(0, distance, False) for distance in (1, 8, 63, 64, 65, 128)]
+        layouts += [(16, 16, False), (64, 0, True), (0, 64, True)]
+        where = (np.arange(n) % 3) != 0
+
+        for name, bits in (("random", random), ("dense", dense)):
+            for in_start, out_start, reverse in layouts:
+                size = max(in_start + n * itemsize, out_start + n)
+                buffer = np.zeros(size, dtype=np.uint8)
+                out = buffer[out_start:out_start + n].view(np.bool_)
+                a = buffer[in_start:in_start + n * itemsize].view(dtype)
+                if reverse:
+                    a = a[::-1]
+
+                for with_where in (False, True):
+                    # Compute the reference after out has overwritten part of a.
+                    a.view(uint)[...] = bits
+                    out[...] = True
+                    ref = reference(a).view(np.uint8)
+
+                    if with_where:
+                        expected = out.view(np.uint8).copy()
+                        expected[where] = ref[where]
+                        np.logical_not(a, out=out, where=where)
+                    else:
+                        expected = ref
+                        np.logical_not(a, out=out)
+
+                    msg = (f"dtype={dtype}, data={name}, input at {in_start}, "
+                           f"output at {out_start}, reversed={reverse}, "
+                           f"where={with_where}")
+                    assert_array_equal(out.view(np.uint8), expected, err_msg=msg)
+
+            # Also check a contiguous 2-D view.
+            buffer = np.zeros(64 + n * itemsize, dtype=np.uint8)
+            out = buffer[:n].view(np.bool_).reshape(25, -1)
+            a = buffer[64:].view(dtype).reshape(25, -1)
+            a.view(uint)[...] = bits.reshape(a.shape)
+            out[...] = True
+            expected = reference(a).view(np.uint8)
+
+            np.logical_not(a, out=out)
+
+            assert_array_equal(out.view(np.uint8), expected,
+                               err_msg=f"dtype={dtype}, data={name}, two-dimensional")

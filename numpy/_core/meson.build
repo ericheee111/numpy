@@ -1364,6 +1364,14 @@ src_umath = umath_gen_headers + [
   'src/umath/_scaled_float_dtype.c',
 ]
 
+# The logical_not kernels require AArch64 NEON intrinsics.
+if cpu_family == 'aarch64'
+  src_umath += [
+    'src/umath/loops_logical_not_aarch64.c',
+    'src/umath/loops_logical_not_aarch64.h',
+  ]
+endif
+
 # SVML object files. If functionality is migrated to universal intrinsics and
 # the object files are no longer needed, comment out the relevant object files
 # here. Note that this migration is desirable; we then get the performance
