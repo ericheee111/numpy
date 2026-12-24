@@ -5578,24 +5578,14 @@ class TestHypotErrorMessages:
 
 
 def _special_bits(dtype):
-    """
-    Bit patterns of the special values of float16, float32 or float64, as
-    Python integers and by name.
-
-    A float16, float32 and float64 value consists of a sign bit, an exponent
-    field of 5, 8 and 11 bits and a mantissa field of 10, 23 and 52 bits.  The
-    NaNs are given by their encoding: a quiet NaN has the most significant
-    mantissa bit set, a signaling NaN has it clear.
-    """
+    """Return bit patterns for special values, including signaling NaNs."""
     itemsize = np.dtype(dtype).itemsize
     exponent_bits = {2: 5, 4: 8, 8: 11}[itemsize]
     mantissa_bits = itemsize * 8 - 1 - exponent_bits
     sign = 1 << (itemsize * 8 - 1)
     mantissa = (1 << mantissa_bits) - 1
-    # one step of the exponent field, the exponent of 1.0 is its bias
     unit = 1 << mantissa_bits
     one = ((1 << (exponent_bits - 1)) - 1) * unit
-    # the exponent field of the infinities and the NaNs
     exponent = ((1 << exponent_bits) - 1) * unit
     quiet = 1 << (mantissa_bits - 1)
 
@@ -5625,16 +5615,12 @@ def _special_bits(dtype):
 
 
 def _from_bits(dtype, bits):
-    """A float16, float32 or float64 array holding the given bit patterns."""
     uint = np.dtype(f"u{np.dtype(dtype).itemsize}").type
     return np.array(bits, dtype=uint).view(dtype)
 
 
 def _logical_not_reference(x):
-    """
-    ``logical_not(x)`` for a float array, computed from the bits of ``x``:
-    True where the bit pattern without its sign bit is zero, that is +0 and -0.
-    """
+    """Check for either sign of zero without comparing floats."""
     itemsize = x.dtype.itemsize
     uint = np.dtype(f"u{itemsize}").type
     bits = np.ascontiguousarray(x).view(uint)
@@ -5644,19 +5630,11 @@ def _logical_not_reference(x):
 def _assert_logical_not(result, expected):
     assert result.dtype == np.bool_
     assert_array_equal(result, expected)
-    # the output is a canonical bool: only the bytes 0 and 1
+    # Check for 0 and 1 explicitly. A mask byte of 0xff also means True.
     assert_array_equal(result.view(np.uint8), expected.view(np.uint8))
 
 
 class TestLogicalNot:
-    """
-    Tests for the float16, float32 and float64 ``logical_not`` loops.
-
-    ``logical_not(x)`` is True if and only if ``x`` is +0 or -0.  The expected
-    values are computed from the bits of the input with integer operations, so
-    they do not depend on the loop that is tested.
-    """
-
     dtypes = [np.float16, np.float32, np.float64]
 
     @pytest.mark.parametrize("dtype", dtypes)
@@ -5668,10 +5646,7 @@ class TestLogicalNot:
     @pytest.mark.parametrize("n", [0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 100])
     @pytest.mark.parametrize("dtype", dtypes)
     def test_lengths(self, dtype, n):
-        # The special values are repeated and rotated by the length, so that
-        # each of them falls into the body and into the tail of a vectorized
-        # loop, whatever its size.  Both zeros are placed at fixed positions,
-        # so that every array of at least two elements contains -0.
+        # Vary which values land in the scalar tail.
         bits = _special_bits(dtype)
         patterns = list(bits.values())
         first = n % len(patterns)
@@ -5685,8 +5660,7 @@ class TestLogicalNot:
 
     @pytest.mark.parametrize("dtype", dtypes)
     def test_large_array(self, dtype):
-        # Special values at both ends and at some places in the middle of an
-        # array that is longer than the buffer size of the iterator.
+        # Exercise more than one iterator buffer's worth of data.
         patterns = list(_special_bits(dtype).values())
         n = 10003
         uint = np.dtype(f"u{np.dtype(dtype).itemsize}").type
@@ -5706,8 +5680,7 @@ class TestLogicalNot:
         patterns = list(_special_bits(dtype).values())
         a = _from_bits(dtype, patterns * 6)[::in_step]
         n = a.size
-        # The output is a strided view of an array that is True everywhere:
-        # the elements that the strided output does not cover must stay True.
+        # Check that the gaps between output elements stay untouched.
         out_buffer = np.ones(n * abs(out_step), dtype=bool)
         out = out_buffer[::out_step]
         expected = np.ones(n * abs(out_step), dtype=bool)
@@ -5722,10 +5695,6 @@ class TestLogicalNot:
     @pytest.mark.parametrize("n", [1, 7, 8, 9, 31, 33])
     @pytest.mark.parametrize("dtype", dtypes)
     def test_unaligned(self, dtype, n):
-        # The input is placed at every byte offset inside an element, 0 being
-        # the aligned one; the output is moved by 0 and 1 bytes.  The lengths
-        # cover the body and the tail of a loop that handles 8 elements at a
-        # time, at every phase.
         itemsize = np.dtype(dtype).itemsize
         uint = np.dtype(f"u{itemsize}").type
         patterns = list(_special_bits(dtype).values())
@@ -5737,8 +5706,7 @@ class TestLogicalNot:
                 in_buffer = np.zeros(n * itemsize + in_offset, dtype=np.uint8)
                 a = in_buffer[in_offset:].view(dtype)
                 a.view(uint)[...] = bits
-                # 2 is a sentinel outside of the output, which is True at
-                # the start
+                # Use 2 to detect writes outside out.
                 out_buffer = np.full(n + out_offset + 1, 2, dtype=np.uint8)
                 out_buffer[out_offset:out_offset + n] = 1
                 out = out_buffer[out_offset:out_offset + n].view(np.bool_)
@@ -5756,8 +5724,6 @@ class TestLogicalNot:
         a = _from_bits(dtype, patterns * 2)
         n = a.size
         mask = (np.arange(n) % 3) != 0
-        # ``where`` leaves the other elements of the output untouched, so the
-        # output is passed in and starts as True everywhere.
         out_buffer = np.ones(n * 2, dtype=bool)
         out = out_buffer[::2]
 
@@ -5770,14 +5736,8 @@ class TestLogicalNot:
 
     @pytest.mark.parametrize("dtype", [np.float32, np.float64])
     def test_errstate_signaling_nan(self, dtype):
-        # The float32 and float64 loops compare with 0.0.  Comparing a
-        # signaling NaN is an invalid floating-point operation, so the error
-        # state of ``invalid`` may apply to it.  Whether ``logical_not``
-        # reports floating-point errors at all is not a property of the
-        # loop, so the expected behaviour is taken from the loop that
-        # handles one element at a time: it is the only loop a strided
-        # input can take.  A loop that handles several elements at once
-        # must not differ from it, for signaling NaNs as for quiet ones.
+        # Compare with a strided input, which skips the NEON loop.
+        # Reporting invalid for signaling NaNs can vary by platform.
         bits = _special_bits(dtype)
         inputs = {
             "sNaN": [bits["+0"], bits["sNaN"], bits["qNaN"], bits["-sNaN"],
@@ -5787,8 +5747,6 @@ class TestLogicalNot:
         }
 
         def behaviour(x, invalid):
-            # (number of RuntimeWarnings, exception or None); when nothing
-            # is raised the result must be right
             with np.errstate(invalid=invalid):
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
@@ -5806,8 +5764,6 @@ class TestLogicalNot:
         for name, patterns in inputs.items():
             # Include both a full vector block and a scalar tail.
             a = _from_bits(dtype, patterns * 3)
-            # The same values, two elements apart: this input cannot take a
-            # loop that needs the elements to be adjacent.
             strided = np.repeat(a, 2)[::2]
 
             for invalid in ("ignore", "warn", "raise"):
@@ -5822,8 +5778,7 @@ class TestLogicalNot:
 
     @pytest.mark.parametrize("invalid", ["ignore", "warn", "raise"])
     def test_errstate_signaling_nan_float16(self, invalid):
-        # The float16 loop tests the bits of the input, there is no
-        # floating-point comparison, so no floating-point error is signalled.
+        # The half loop checks the bits, so an sNaN should not signal invalid.
         a = _from_bits(np.float16, list(_special_bits(np.float16).values()))
         with np.errstate(invalid=invalid):
             with assert_no_warnings():

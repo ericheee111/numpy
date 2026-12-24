@@ -9,13 +9,7 @@
 #include "fast_loop_macros.h"
 #include "loops_logical_not_aarch64.h"
 
-/*
- * The kernels use the 64-bit lanes of AArch64 NEON and are compiled only when
- * NEON belongs to the baseline of the build: meson defines NPY_HAVE_NEON then
- * and leaves it undefined for -Ddisable-optimization=true and
- * -Dcpu-baseline=NONE.  The entry functions are always compiled; without the
- * kernels they return 0 and the callers keep their loops for single elements.
- */
+/* Only use NEON when it is part of the CPU baseline. */
 #if defined(__aarch64__) && defined(NPY_HAVE_NEON)
     #include <arm_neon.h>
 #endif
@@ -37,6 +31,7 @@ half_logical_not_aarch64_contig(char **args, npy_intp len)
 {
     const uint16_t *ip = (const uint16_t *)args[0];
     npy_bool *op = (npy_bool *)args[1];
+    /* Ignore the sign of zero without converting half to float. */
     const uint16x8_t sign_mask = vdupq_n_u16((uint16_t)0x7fff);
     const uint16x8_t zero = vdupq_n_u16(0);
     const uint8x8_t one = vdup_n_u8(1);
@@ -44,6 +39,7 @@ half_logical_not_aarch64_contig(char **args, npy_intp len)
     for (; len >= 8; len -= 8, ip += 8, op += 8) {
         uint16x8_t mag = vandq_u16(vld1q_u16(ip), sign_mask);
         uint16x8_t cmp = vceqq_u16(mag, zero);
+        /* NEON comparisons set all bits for true. npy_bool needs 1. */
         vst1_u8(op, vand_u8(vmovn_u16(cmp), one));
     }
 
