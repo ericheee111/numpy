@@ -5575,3 +5575,221 @@ class TestHypotErrorMessages:
     def test_hypot_error_message_multiple_args(self):
         with pytest.raises(TypeError, match="hypot\\(\\) takes .* but 4 were given"):
             np.hypot(1, 2, 3, 4)
+
+
+# Bit patterns of signaling NaNs: positive, negative and with a payload.
+# Converting one from a Python float quiets it, so build it from bits.
+_SNAN_BITS = {
+    np.float32: [0x7f800001, 0xff800001, 0x7fa00000],
+    np.float64: [0x7ff0000000000001, 0xfff0000000000001, 0x7ff4000000000000],
+}
+
+# The boolean operation of each logical ufunc on the truth of its operands.
+_LOGICAL_OPS = {
+    np.logical_not: operator.invert,
+    np.logical_and: operator.and_,
+    np.logical_or: operator.or_,
+    np.logical_xor: operator.xor,
+}
+_LOGICAL_IDS = ["not", "and", "or", "xor"]
+_binary_logical = [np.logical_and, np.logical_or, np.logical_xor]
+_float_dtypes = [np.float32, np.float64]
+
+# Every logical ufunc paired with the index of each of its inputs, for the
+# tests that use one input in particular.
+_logical_inputs = [
+    pytest.param(ufunc, which, id=f"{name}{which}")
+    for name, ufunc in zip(_LOGICAL_IDS, _LOGICAL_OPS) for which in range(ufunc.nin)]
+
+
+def _special_values(dtype):
+    """Return the special values of `dtype`, signaling NaNs included."""
+    info = np.finfo(dtype)
+    largest_subnormal = np.nextafter(info.smallest_normal, dtype(0))
+    values = np.array([
+        0.0, -0.0, 1.0, -1.0, 0.5, 2.0,
+        info.smallest_subnormal, -info.smallest_subnormal,
+        largest_subnormal, -largest_subnormal,
+        info.smallest_normal, -info.smallest_normal,
+        info.max, -info.max,
+        np.inf, -np.inf, np.nan, -np.nan,
+    ], dtype=dtype)
+    snan = np.array(_SNAN_BITS[dtype], dtype=f"u{info.bits // 8}").view(dtype)
+    return np.concatenate([values, snan])
+
+
+def _operands(ufunc, dtype, n):
+    """`n` elements of the special values of `dtype` for every input of
+    `ufunc`; the inputs of a binary ufunc hold different values."""
+    return tuple(np.resize(np.roll(_special_values(dtype), 8 * i), n)
+                 for i in range(ufunc.nin))
+
+
+def _logical_reference(ufunc, *inputs):
+    """The result of the logical `ufunc`, from the bits of its inputs: an
+    operand is true where not all of its bits except the sign are zero.
+    Comparing bits instead of floats keeps signaling NaNs quiet."""
+    truth = []
+    for a in inputs:
+        sign = 1 << (a.dtype.itemsize * 8 - 1)
+        truth.append((a.view(f"u{a.dtype.itemsize}") & (sign - 1)) != 0)
+    return _LOGICAL_OPS[ufunc](*truth)
+
+
+def _assert_logical_result(result, expected):
+    assert_array_equal(result, expected)
+    assert result.dtype == np.bool_
+    # A comparison may set every bit of True. The bytes of the result must
+    # still be 0 or 1.
+    assert_array_equal(result.view(np.uint8), expected.view(np.uint8))
+
+
+def _invalid_behaviour(call, invalid):
+    """Call `call` with invalid set to `invalid`. Return the result, which is
+    None if a FloatingPointError was raised, the number of RuntimeWarnings
+    and whether the error was raised."""
+    with np.errstate(invalid=invalid), warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            result = call()
+        except FloatingPointError:
+            return None, 0, True
+    return result, sum(issubclass(w.category, RuntimeWarning) for w in caught), False
+
+
+class TestLogical:
+    dtypes = _float_dtypes
+
+    @pytest.mark.parametrize("ufunc", _LOGICAL_OPS, ids=_LOGICAL_IDS)
+    @pytest.mark.parametrize("dtype", dtypes)
+    def test_special_values(self, dtype, ufunc):
+        a = _special_values(dtype)
+        # Every pair of special values, which includes the four combinations
+        # of a true and a false operand. A unary ufunc gets the first of the
+        # two, in which every value appears a.size times in a row.
+        inputs = (np.repeat(a, a.size), np.tile(a, a.size))[:ufunc.nin]
+
+        with np.errstate(invalid="ignore"):
+            res = ufunc(*inputs)
+
+        _assert_logical_result(res, _logical_reference(ufunc, *inputs))
+
+    @pytest.mark.parametrize("n", [0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 10003])
+    @pytest.mark.parametrize("ufunc", _LOGICAL_OPS, ids=_LOGICAL_IDS)
+    @pytest.mark.parametrize("dtype", dtypes)
+    def test_lengths(self, dtype, ufunc, n):
+        # Zero and one element, lengths around the widths of the vectors of
+        # the common targets and of their unrolled loops, and a length past
+        # the default buffer of 8192 bytes of the ufunc machinery.
+        inputs = _operands(ufunc, dtype, n)
+        # Use 2 to detect elements that are not written.
+        out = np.full(n, 2, dtype=np.uint8).view(np.bool_)
+
+        with np.errstate(invalid="ignore"):
+            res = ufunc(*inputs, out=out)
+
+        _assert_logical_result(res, _logical_reference(ufunc, *inputs))
+
+    @pytest.mark.parametrize(
+        "steps",
+        # Steps of the inputs and of the output; logical_not has no second
+        # input, so it does not use the second step.
+        [(2, 3, 1), (1, 1, 2), (-1, 1, 1), (1, 1, -1)],
+    )
+    @pytest.mark.parametrize("ufunc", _LOGICAL_OPS, ids=_LOGICAL_IDS)
+    @pytest.mark.parametrize("dtype", dtypes)
+    def test_strided(self, dtype, ufunc, steps):
+        base = _special_values(dtype).repeat(6)
+        inputs = [np.roll(base, 5 * i)[::step]
+                  for i, step in enumerate(steps[:ufunc.nin])]
+        n = min(a.size for a in inputs)
+        inputs = [a[:n] for a in inputs]
+        out_buffer = np.ones(n * abs(steps[2]), dtype=bool)
+        out = out_buffer[::steps[2]]
+        expected = np.ones(n * abs(steps[2]), dtype=bool)
+        expected[::steps[2]] = _logical_reference(ufunc, *inputs)
+
+        with np.errstate(invalid="ignore"):
+            res = ufunc(*inputs, out=out)
+
+        assert res is out
+        _assert_logical_result(res, expected[::steps[2]])
+        # The gaps between the output elements stay untouched.
+        assert_array_equal(out_buffer, expected)
+
+    @pytest.mark.parametrize("ufunc", _binary_logical, ids=["and", "or", "xor"])
+    @pytest.mark.parametrize("dtype", dtypes)
+    def test_zero_stride(self, dtype, ufunc):
+        # A Python scalar, a NumPy scalar and an array broadcast along an
+        # axis are operands with a step of 0.
+        a = _special_values(dtype)
+        pairs = [(x, y) for s in (0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan,
+                                  dtype(-1.0))
+                 for x, y in ((s, a), (a, s))]
+        pairs += [(a[:, None], np.roll(a, 5)[None, :4]),
+                  (np.roll(a, 5)[None, :4], a[:, None])]
+        for x, y in pairs:
+            with np.errstate(invalid="ignore"):
+                res = ufunc(x, y)
+            _assert_logical_result(res, _logical_reference(
+                ufunc, np.asarray(x, dtype), np.asarray(y, dtype)))
+
+    @pytest.mark.parametrize("ufunc", _LOGICAL_OPS, ids=_LOGICAL_IDS)
+    @pytest.mark.parametrize("dtype", dtypes)
+    def test_where(self, dtype, ufunc):
+        # With a contiguous output the masked loop calls the inner loop once
+        # per run of True in the mask, with a length of its own: here 1, 7,
+        # 8, 9, 16 and 33, each followed by one False.
+        mask = np.repeat([True, False] * 6, [1, 1, 7, 1, 8, 1, 9, 1, 16, 1, 33, 1])
+        inputs = _operands(ufunc, dtype, mask.size)
+        # Use 2 to detect positions that are not written.
+        out = np.full(mask.size, 2, dtype=np.uint8).view(np.bool_)
+
+        with np.errstate(invalid="ignore"):
+            ufunc(*inputs, out=out, where=mask)
+
+        expected = np.full(mask.size, 2, dtype=np.uint8)
+        expected[mask] = _logical_reference(ufunc, *inputs)[mask]
+        assert_array_equal(out.view(np.uint8), expected)
+
+    @pytest.mark.parametrize("invalid", ["warn", "raise"])
+    @pytest.mark.parametrize("part", ["first", "last", "none"])
+    @pytest.mark.parametrize("ufunc, which", _logical_inputs)
+    @pytest.mark.parametrize("dtype", dtypes)
+    def test_errstate_signaling_nan(self, dtype, ufunc, which, part, invalid):
+        # Reporting invalid for a signaling NaN can vary by platform. Only
+        # require a contiguous input to behave like a strided one, which takes
+        # the loop that handles one element at a time. Quiet NaNs never
+        # report, on either path.
+        # Input `which` holds a signaling NaN in an early element ("first"),
+        # in the last one ("last") or none ("none"). The floating-point status
+        # is checked once per loop call, so a signaling NaN in one part would
+        # hide that the other does not report one.
+        patterns = ([0.0, np.nan, 1.0, np.nan, -1.0], [1.0, 0.0, np.nan, np.inf, 0.0])
+        inputs = [np.resize(np.array(p, dtype=dtype), 9)
+                  for p in patterns[:ufunc.nin]]
+        bits = inputs[which].view(f"u{np.dtype(dtype).itemsize}")
+        if part == "first":
+            bits[1] = _SNAN_BITS[dtype][0]
+        elif part == "last":
+            bits[8] = _SNAN_BITS[dtype][1]
+
+        def behaviour(*arrays):
+            """Return the number of RuntimeWarnings and whether a
+            FloatingPointError was raised."""
+            result, nwarn, raised = _invalid_behaviour(lambda: ufunc(*arrays), invalid)
+            if not raised:
+                _assert_logical_result(result, _logical_reference(ufunc, *arrays))
+            return nwarn, raised
+
+        one_by_one = behaviour(*(np.repeat(a, 2)[::2] for a in inputs))
+        if part == "none" or ufunc in (np.logical_and, np.logical_or):
+            # Quiet NaNs never report. logical_and and logical_or also clear
+            # the floating-point status at the end of the loop.
+            assert one_by_one == (0, False)
+        elif ufunc is np.logical_xor:
+            # logical_xor reports a signaling NaN like logical_not does.
+            _, nwarn, raised = _invalid_behaviour(
+                lambda: np.logical_not(np.repeat(inputs[which], 2)[::2]), invalid)
+            assert one_by_one == (nwarn, raised)
+        assert behaviour(*inputs) == one_by_one
