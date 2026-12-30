@@ -622,7 +622,7 @@ defdict = {
           'PyUFunc_SimpleBinaryComparisonTypeResolver',
           TD(nodatetime_or_obj, out='?', dispatch=[
               ('loops_logical', '?'),
-              ('loops_autovec', ints),
+              ('loops_autovec', ints + 'fd'),
           ]),
           TD(O, f='npy_ObjectLogicalAnd'),
           no_float_errors=True,
@@ -633,7 +633,7 @@ defdict = {
           None,
           TD(nodatetime_or_obj, out='?', dispatch=[
               ('loops_logical', '?'),
-              ('loops_autovec', ints),
+              ('loops_autovec', ints + 'fd'),
           ]),
           TD(O, f='npy_ObjectLogicalNot'),
           no_float_errors=True,
@@ -644,7 +644,7 @@ defdict = {
           'PyUFunc_SimpleBinaryComparisonTypeResolver',
           TD(nodatetime_or_obj, out='?', dispatch=[
               ('loops_logical', '?'),
-              ('loops_autovec', ints),
+              ('loops_autovec', ints + 'fd'),
           ]),
           TD(O, f='npy_ObjectLogicalOr'),
           no_float_errors=True,
@@ -656,7 +656,7 @@ defdict = {
           TD('?', out='?', cfunc_alias='not_equal',
                            dispatch=[('loops_comparison', '?')]),
           TD(no_bool_times_obj, out='?', dispatch=[
-              ('loops_autovec', ints),
+              ('loops_autovec', ints + 'fd'),
           ]),
           # TODO: using obj.logical_xor() seems pretty much useless:
           TD(P, f='logical_xor'),
