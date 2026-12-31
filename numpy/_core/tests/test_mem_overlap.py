@@ -1,4 +1,5 @@
 import itertools
+import operator
 
 import pytest
 
@@ -597,6 +598,56 @@ def assert_copy_equivalent(operation, args, out, **kwargs):
         assert_equal(got, expected)
 
 
+# The boolean operation of each logical ufunc on the truth of its operands.
+_LOGICAL_OPS = {
+    np.logical_not: operator.invert,
+    np.logical_and: operator.and_,
+    np.logical_or: operator.or_,
+    np.logical_xor: operator.xor,
+}
+_LOGICAL_IDS = ["not", "and", "or", "xor"]
+_float_dtypes = [np.float32, np.float64]
+
+# Every logical ufunc paired with the index of each of its inputs, for the
+# test that uses one input in particular.
+_logical_inputs = [
+    pytest.param(ufunc, which, id=f"{name}{which}")
+    for name, ufunc in zip(_LOGICAL_IDS, _LOGICAL_OPS) for which in range(ufunc.nin)]
+
+
+def assert_logical_layout(ufunc, dtype, starts, n, values, out_value):
+    """Call `ufunc` on inputs of `n` elements of `dtype` that start at the
+    first bytes `starts` of a buffer, the output at the last of them, and
+    compare the whole buffer.
+
+    The inputs hold `values` and the output `out_value` before the call. The
+    buffer holds the byte 2 everywhere else, so that writes outside of the
+    output and changes of the inputs are noticed. The reference comes from
+    the inputs after the output was filled, as inputs and output may share
+    bytes.
+    """
+    itemsize = np.dtype(dtype).itemsize
+    in_starts, out_start = starts[:ufunc.nin], starts[-1]
+    size = max(out_start + n, *(s + n * itemsize for s in in_starts))
+    buffer = np.full(size + 16, 2, dtype=np.uint8)
+    out = buffer[8 + out_start : 8 + out_start + n].view(np.bool_)
+    inputs = [buffer[8 + s : 8 + s + n * itemsize].view(dtype)
+              for s in in_starts]
+    for a, value in zip(inputs, values):
+        a[...] = value
+    out[...] = out_value
+    # The truth of the inputs by their bits, which keeps signaling NaNs
+    # quiet.
+    magnitude = (1 << (itemsize * 8 - 1)) - 1
+    truth = [(a.view(f"u{itemsize}") & magnitude) != 0 for a in inputs]
+    expected = buffer.copy()
+    expected[8 + out_start : 8 + out_start + n] = _LOGICAL_OPS[ufunc](*truth)
+
+    ufunc(*inputs, out=out)
+
+    assert_array_equal(buffer, expected)
+
+
 class TestUFunc:
     """
     Test ufunc call memory overlap handling
@@ -931,3 +982,82 @@ class TestUFunc:
 
         x += x.T
         assert_array_equal(x - x.T, 0)
+
+    @pytest.mark.parametrize("starts", [
+        # Byte offsets in the buffer of the first input, of the second input
+        # (which logical_not does not have) and of the output. The inputs do
+        # not partially overlap each other. The ufunc machinery hands the loop
+        # the raw arrays when they are at or ahead of the output, otherwise it
+        # copies the output first.
+        (64, 1000, 0),     # the output overlaps the first input
+        (1000, 64, 0),     # the output overlaps the second input
+        (64, 64, 64),      # both inputs and the output at the same address
+        (0, 1000, 256),    # the output comes after the first input
+        # At 64 bytes the first input is aligned, at 65 bytes it is not and
+        # the ufunc machinery copies it to an aligned buffer.
+        (65, 1000, 0),
+    ])
+    @pytest.mark.parametrize("ufunc", _LOGICAL_OPS, ids=_LOGICAL_IDS)
+    @pytest.mark.parametrize("dtype", _float_dtypes)
+    def test_logical_float_overlap(self, dtype, ufunc, starts):
+        n = 100
+        # Zeros and the smallest subnormals differ in one byte only, so that
+        # a store which clobbers unread input changes the result. The first
+        # half of each input is nonzero on purpose: its result is False, so
+        # with the output after the input, a loop that computed in place
+        # would store zeros over input elements it has not read yet.
+        subnormal = np.finfo(dtype).smallest_subnormal
+        rng = np.random.RandomState(1234)
+        values = []
+        for _ in range(ufunc.nin):
+            value = (rng.randint(0, 2, n) * subnormal).astype(dtype)
+            value[rng.randint(0, 2, n).astype(bool)] *= -1
+            value[:n // 2] = subnormal
+            values.append(value)
+
+        assert_logical_layout(ufunc, dtype, starts, n, values, True)
+
+    @pytest.mark.parametrize("layout, n", [
+        # The inputs and the output do not overlap but are close together.
+        ("output_first", 33), ("input_first", 7),
+        # The output starts at the address of the first input. For a single
+        # element, reading the inputs before writing the output is safe.
+        ("same_address", 1),
+    ])
+    @pytest.mark.parametrize("ufunc", _LOGICAL_OPS, ids=_LOGICAL_IDS)
+    @pytest.mark.parametrize("dtype", _float_dtypes)
+    def test_logical_float_no_overlap(self, dtype, ufunc, layout, n):
+        itemsize = np.dtype(dtype).itemsize
+        if layout == "output_first":
+            # Round the offset up to a multiple of 8, the largest itemsize.
+            # The ufunc machinery copies an unaligned input before the loop
+            # sees it, which would do away with the layout.
+            starts = ((n + 7) // 8 * 8, 1000, 0)
+        elif layout == "input_first":
+            starts = (0, 1000, n * itemsize)
+        else:
+            starts = (0, itemsize, 0)
+        values = [np.resize(np.roll([0.0, -0.0, 1.0, -1.0, np.inf, -np.inf], 2 * i), n)
+                  for i in range(ufunc.nin)]
+
+        assert_logical_layout(ufunc, dtype, starts, n, values, False)
+
+    @pytest.mark.parametrize("ufunc, which", _logical_inputs)
+    @pytest.mark.parametrize("dtype", _float_dtypes)
+    def test_logical_float_output_in_last_element(self, dtype, ufunc, which):
+        # The output starts inside the last element of input `which`. The
+        # overlap check of the loop misses this layout, so the ufunc machinery
+        # has to copy the output before the loop runs. The last element of
+        # input `which` is a zero, so that overwriting it before it is read
+        # changes the result. For logical_and the last element of the other
+        # input is made nonzero, as a false operand hides the covered one.
+        n = 13
+        starts = [1000, 1000, (n - 1) * np.dtype(dtype).itemsize + 1]
+        starts[which] = 0
+        values = [np.resize(p, n) for p in (
+            [0.0, -0.0, 1.0, -1.0, np.inf, -np.inf],
+            [0.0, 1.0, 1.0, -1.0, np.inf, -np.inf])[:ufunc.nin]]
+        if ufunc is np.logical_and:
+            values[1 - which][-1] = 1.0
+
+        assert_logical_layout(ufunc, dtype, starts, n, values, False)
