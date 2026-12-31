@@ -336,10 +336,9 @@ NPY_NO_EXPORT void NPY_CPU_DISPATCH_CURFX(@TYPE@_logical_not)
 }
 
 /**begin repeat1
- * #kind = logical_and, logical_or, logical_xor#
- * #OP = &, |, !=#
- * #GEN = in1 && in2, in1 || in2, (!!in1) != (!!in2)#
- * #CLEAR = 1, 1, 0#
+ * #kind = logical_and, logical_or#
+ * #OP = &, |#
+ * #LOP = &&, ||#
  */
 NPY_NO_EXPORT void NPY_CPU_DISPATCH_CURFX(@TYPE@_@kind@)
 (char **args, npy_intp const *dimensions, npy_intp const *steps, void *NPY_UNUSED(func))
@@ -362,14 +361,38 @@ NPY_NO_EXPORT void NPY_CPU_DISPATCH_CURFX(@TYPE@_@kind@)
         BINARY_LOOP {
             const @type@ in1 = *(@type@ *)ip1;
             const @type@ in2 = *(@type@ *)ip2;
-            *((npy_bool *)op1) = @GEN@;
+            *((npy_bool *)op1) = in1 @LOP@ in2;
         }
     }
-#if @CLEAR@
     npy_clear_floatstatus_barrier((char*)dimensions);
-#endif
 }
 /**end repeat1**/
+
+NPY_NO_EXPORT void NPY_CPU_DISPATCH_CURFX(@TYPE@_logical_xor)
+(char **args, npy_intp const *dimensions, npy_intp const *steps, void *NPY_UNUSED(func))
+{
+    const npy_intp len = dimensions[0];
+
+    if (len > 1 && IS_BINARY_CONT(@type@, npy_bool) &&
+            !is_mem_overlap(args[0], steps[0], args[2], steps[2], len) &&
+            !is_mem_overlap(args[1], steps[1], args[2], steps[2], len)) {
+        const @type@ *ip1 = (const @type@ *)args[0];
+        const @type@ *ip2 = (const @type@ *)args[1];
+        npy_bool *op = (npy_bool *)args[2];
+        npy_intp i;
+
+        for (i = 0; i < len; i++) {
+            op[i] = (ip1[i] != 0) != (ip2[i] != 0);
+        }
+    }
+    else {
+        BINARY_LOOP {
+            const @type@ in1 = *(@type@ *)ip1;
+            const @type@ in2 = *(@type@ *)ip2;
+            *((npy_bool *)op1) = (!!in1) != (!!in2);
+        }
+    }
+}
 /**end repeat**/
 
 /*
